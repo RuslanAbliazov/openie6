@@ -84,9 +84,14 @@ transformers 5.27.1, pytorch-lightning 2.6.6, spaCy 3.8.21):
 | `--mode train --task oie` on 0.2 % of the batches | 22 steps, train loss 2.279, validates on CaRB dev, checkpoint written |
 | `--mode predict --task conj` | runs, writes `<out>.conj` |
 | `--mode splitpredict` with both checkpoints | runs both stages, writes `<out>.conj` and `<out>.oie` |
+| released `oie_model` on CaRB test, `--mode test` | F1 0.5395, AUC 0.3572 — the F1 54.0 / AUC 35.7 reported below |
+| released `warmup_oie_model` on CaRB test | F1 0.5241, AUC 0.3370 — the F1 52.4 / AUC 33.8 reported below |
 
-Those four runs use smoke-sized checkpoints, so their numbers say nothing about
-quality — they check that the pipeline works.
+The first four runs use smoke-sized checkpoints, so their numbers say nothing about
+quality — they check that the pipeline works. The last two use the released
+checkpoints from Zenodo 4055395 and reproduce the published scores. Note that the
+7 GB archive downloaded short once with curl reporting success; check it against
+the record's md5 (`85529bf80f5afae6fac533f38192c271`) before unpacking.
 
 ## Download Resources
 Download Data (50 MB)

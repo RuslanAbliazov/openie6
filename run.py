@@ -124,7 +124,8 @@ def train(hparams, checkpoint_callback, meta_data_vocab, train_dataloader, val_d
     trainer = Trainer(**trainer_kwargs)
     trainer.fit(model, train_dataloaders=train_dataloader,
                 val_dataloaders=val_dataloader)
-    shutil.move(hparams.save+f'/logs/train.part', hparams.save+f'/logs/train')
+    if os.path.exists(hparams.save + f'/logs/train.part'):
+        shutil.move(hparams.save+f'/logs/train.part', hparams.save+f'/logs/train')
 
 
 def resume(hparams, checkpoint_callback, meta_data_vocab, train_dataloader, val_dataloader, test_dataloader, all_sentences):
@@ -177,6 +178,8 @@ def test(hparams, checkpoint_callback, meta_data_vocab, train_dataloader, val_da
         model._metric.conj_word_mapping = conj_word_mapping
 
     logger = get_logger('test', hparams)
+    # Lightning 2 creates the log directory lazily, on the first write
+    os.makedirs(hparams.save + '/logs', exist_ok=True)
     test_f = open(hparams.save+'/logs/test.txt', 'w')
 
     accelerator, devices = pick_accelerator(hparams.gpus)
@@ -188,7 +191,8 @@ def test(hparams, checkpoint_callback, meta_data_vocab, train_dataloader, val_da
         test_f.write(f'{checkpoint_path}\t{result}\n')
         test_f.flush()
     test_f.close()
-    shutil.move(hparams.save+f'/logs/test.part', hparams.save+f'/logs/test')
+    if os.path.exists(hparams.save + f'/logs/test.part'):
+        shutil.move(hparams.save+f'/logs/test.part', hparams.save+f'/logs/test')
 
 def predict(hparams, checkpoint_callback, meta_data_vocab, train_dataloader, val_dataloader, test_dataloader, all_sentences, mapping=None, conj_word_mapping=None):
     if hparams.task == 'conj':
