@@ -13,3 +13,8 @@ models
 *tar.gz
 sentences.txt
 predictions.txt*
+
+# local virtualenv and Lightning 2 default log dir
+.venv
+venv
+lightning_logs

@@ -19,6 +19,75 @@ python -m nltk.downloader punkt
 All results have been obtained on V100 GPU with CUDA 10.0
 NOTE: HuggingFace transformers==2.6.0 is necessary. The latest version has a breaking change in the way tokenizer is used in the code. It will not raise an error but will give wrong results!
 
+## Installation on current library versions (CUDA, Apple Silicon, CPU)
+
+`requirements.txt` above pins Python 3.6 with torch 1.2, pytorch-lightning 0.7.6 and
+torchtext 0.5. None of those have wheels for current platforms and torchtext is no
+longer released at all, so the code was moved to a current stack; see
+`requirements-modern.txt`.
+
+```
+python3 -m venv .venv && . .venv/bin/activate
+pip install -r requirements-modern.txt
+python -m spacy download en_core_web_sm
+python -c "import nltk; nltk.download('punkt'); nltk.download('punkt_tab'); nltk.download('stopwords')"
+```
+
+The device is chosen automatically — CUDA, then Apple Silicon (MPS), then CPU.
+`--gpus` is still accepted and `OPENIE6_DEVICE=cuda|mps|cpu` overrides the choice.
+
+What is different from the original setup:
+
+* **torchtext is gone.** `data.Field`, `NestedField`, `Example` and `Dataset` were used
+  only to pad batches and to map sentences to ids; `fields.py` now provides those three
+  behaviours, keeping torchtext's reserved ids (0 `<unk>`, 1 `<pad>`).
+* **pytorch-lightning 2.** `pytorch_lightning.logging` is now `loggers`;
+  `validation_epoch_end` / `test_epoch_end` became `on_*_epoch_end` with the step
+  outputs collected by the module; `get_progress_bar_dict` is gone; `ModelCheckpoint`
+  takes `dirpath` + `filename` instead of `filepath`, and `every_n_epochs` instead of
+  `period`; `Trainer.add_argparse_args` was removed, so the flags the code reads
+  (`--gpus`, `--num_sanity_val_steps`, `--accumulate_grad_batches`,
+  `--gradient_clip_val`, `--train_percent_check`, `--val_check_interval`) are declared
+  in `params.add_trainer_args`. `--track_grad_norm` and `--num_tpu_cores` are accepted
+  and ignored.
+* **Several optimizers.** `--multi_opt` gave Lightning one optimizer per constraint and
+  relied on `optimizer_idx`, which Lightning 2 dropped. That path now switches the
+  module to manual optimization and does the optimizer loop, the gradient accumulation
+  and the clipping itself, so `--accumulate_grad_batches` and `--gradient_clip_val`
+  keep working there.
+* **Checkpoints.** Lightning 2 removed `Trainer(resume_from_checkpoint=...)` and cannot
+  read the 0.7.6 layout, so the state dict is applied to the model directly. The
+  hyperparameters are read from `hparams` (0.7.6) or `hyper_parameters` (Lightning 2),
+  so released and freshly trained checkpoints both load. `torch.load` is called with
+  `weights_only=False`, which those files need.
+* **transformers 4/5.** `batch_encode_plus` was removed — the tokenizer is called
+  directly, with `add_special_tokens=False` at the call instead of at construction,
+  where it now clashes with the method of that name. The encoder returns a
+  `ModelOutput`, so `hidden_states, _ = model(...)` would unpack its *keys*;
+  `last_hidden_state` is read instead. A `BertLayer` returned a tuple up to
+  transformers 4 and returns a tensor in 5, so both are handled. `AdamW` comes from
+  `torch.optim` when transformers no longer provides it.
+* **spaCy 3.** `Doc.merge`, used by `remerge_sent`, was removed; `retokenize()`
+  replaces it.
+* `sklearn.preprocessing.data.binarize` -> `sklearn.preprocessing.binarize`
+  (the private path went away in scikit-learn 0.22), and the unused
+  `from overrides import overrides` is dropped.
+* The rescoring import (`imojie.aggregate.score`) happens inside the `--rescoring`
+  branch now, so the bundled imojie/allennlp stack is only needed when that flag is used.
+
+Checked on 2026-12-29 (MacBook Pro M4 Pro, 48 GB; Python 3.12.13, torch 2.16.0,
+transformers 5.27.1, pytorch-lightning 2.6.6, spaCy 3.8.21):
+
+| check | result |
+|---|---|
+| `--mode train_test --task conj` on 2 % of the training batches | runs end to end on MPS, writes a checkpoint, evaluates on the PTB test split |
+| `--mode train --task oie` on 0.2 % of the batches | 22 steps, train loss 2.279, validates on CaRB dev, checkpoint written |
+| `--mode predict --task conj` | runs, writes `<out>.conj` |
+| `--mode splitpredict` with both checkpoints | runs both stages, writes `<out>.conj` and `<out>.oie` |
+
+Those four runs use smoke-sized checkpoints, so their numbers say nothing about
+quality — they check that the pipeline works.
+
 ## Download Resources
 Download Data (50 MB)
 ```

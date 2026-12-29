@@ -1,0 +1,20 @@
+# Versions this code was re-checked with in December 2026 on Python 3.12
+# (macOS arm64).  requirements.txt above targets Python 3.7 with torch 1.2,
+# pytorch-lightning 0.7.6 and torchtext 0.5, none of which have wheels for
+# current platforms; torchtext is no longer released at all and the few things
+# it was used for now live in fields.py.
+torch>=2.2
+transformers>=4.30
+pytorch-lightning>=2.0
+tensorboardX>=2.6          # the TensorBoard logger needs one of tensorboard/tensorboardX
+spacy>=3.5                 # plus: python -m spacy download en_core_web_sm
+nltk>=3.8                  # plus: python -c "import nltk; nltk.download('punkt_tab')"
+numpy>=1.26
+pandas>=2.0
+scikit-learn>=1.0
+tqdm>=4.60
+regex>=2022.1.18
+docopt>=0.6.2
+ipdb>=0.13
+# --rescoring additionally needs the bundled imojie package and its allennlp stack,
+# which is not part of this set.

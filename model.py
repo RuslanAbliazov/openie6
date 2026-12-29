@@ -14,14 +14,17 @@ import regex as re
 
 import torch
 import torch.nn.functional as F
-from torchtext import data
 from torch import nn
 from torch.utils.data import DataLoader
 from torch.nn import LSTM, CrossEntropyLoss
 from torch.optim import Adam
 import pytorch_lightning as pl
 from pytorch_lightning.callbacks import EarlyStopping
-from transformers import AdamW, AutoModel
+from transformers import AutoModel
+try:  # transformers >= 5 dropped its own AdamW
+    from transformers import AdamW
+except ImportError:
+    from torch.optim import AdamW
 
 from oie_readers.extraction import Extraction
 import data
@@ -50,7 +53,13 @@ class Model(pl.LightningModule):
 
     def __init__(self, hparams, meta_data_vocab=None):
         super(Model, self).__init__()
-        self.hparams = hparams
+        # Lightning 2 makes `hparams` read-only; save_hyperparameters fills it instead
+        self.save_hyperparameters(hparams)
+        # several optimizers (--multi_opt) require manual optimization in Lightning 2
+        self.automatic_optimization = not (
+            getattr(hparams, 'multi_opt', False) and getattr(hparams, 'constraints', None))
+        self._validation_outputs = []
+        self._test_outputs = []
 
         self._base_model = AutoModel.from_pretrained(
             hparams.model_str, cache_dir='data/pretrained_cache')
@@ -116,7 +125,8 @@ class Model(pl.LightningModule):
             depth = self._max_depth
 
         loss, lstm_loss = 0, 0
-        hidden_states, _ = self._base_model(batch.text)
+        # transformers returns a ModelOutput now; unpacking it would yield its keys
+        hidden_states = self._base_model(batch.text).last_hidden_state
         output_dict = dict()
         # (batch_size, seq_length, max_depth, num_labels)
         all_depth_scores = []
@@ -124,7 +134,9 @@ class Model(pl.LightningModule):
         d = 0
         while True:
             for layer in self._iterative_transformer:
-                hidden_states = layer(hidden_states)[0]
+                # a BertLayer returned a tuple up to transformers 4 and a tensor in 5
+                layer_output = layer(hidden_states)
+                hidden_states = layer_output[0] if isinstance(layer_output, tuple) else layer_output
 
             hidden_states = self._dropout(hidden_states)
             word_hidden_states = torch.gather(hidden_states, 1, batch.word_starts.unsqueeze(2).repeat(1, 1, hidden_states.shape[2]))
@@ -256,32 +268,45 @@ class Model(pl.LightningModule):
 
         return hinge_loss
 
-    def get_progress_bar_dict(self):
-        running_train_loss = self.trainer.running_loss.mean()
-        avg_training_loss = running_train_loss.cpu().item() if running_train_loss is not None else float('NaN')
-        if type(self.trainer.checkpoint_callback.kth_value) != type(0.0):
-            best = self.trainer.checkpoint_callback.kth_value.item()
-        else:
-            best = self.trainer.checkpoint_callback.kth_value
-        tqdm = {'loss': '{:.3f}'.format(avg_training_loss), 'best': best}
-        return tqdm
-
-    def training_step(self, batch, batch_idx, optimizer_idx=-1):
+    def training_step(self, batch, batch_idx):
         batch = data.dotdict(batch)
 
-        if self.hparams.multi_opt:
-            constraints = self.hparams.constraints.split('_')[optimizer_idx]
-            cweights = float(self.hparams.cweights.split('_')[optimizer_idx])
-        else:
-            constraints = self.hparams.constraints
-            cweights = float(self.hparams.cweights)
+        if not self.automatic_optimization:
+            # One optimizer per constraint. Lightning 2 dropped optimizer_idx, so the
+            # loop, the gradient accumulation and the clipping are done here by hand.
+            optimizers = self.optimizers()
+            if not isinstance(optimizers, (list, tuple)):
+                optimizers = [optimizers]
+            constraint_names = self.hparams.constraints.split('_')
+            cweight_values = self.hparams.cweights.split('_')
+            accumulate = max(1, int(getattr(self.hparams, 'accumulate_grad_batches', 1) or 1))
+            clip_val = getattr(self.hparams, 'gradient_clip_val', None)
+            total_loss = None
+            for optimizer_idx, optimizer in enumerate(optimizers):
+                output_dict = self.forward(
+                    batch, mode='train', batch_idx=batch_idx,
+                    constraints=constraint_names[optimizer_idx],
+                    cweights=float(cweight_values[optimizer_idx]))
+                loss = output_dict['loss'] / accumulate
+                self.manual_backward(loss)
+                if (batch_idx + 1) % accumulate == 0:
+                    if clip_val:
+                        self.clip_gradients(optimizer, gradient_clip_val=float(clip_val),
+                                            gradient_clip_algorithm="norm")
+                    optimizer.step()
+                    optimizer.zero_grad()
+                detached = output_dict['loss'].detach()
+                total_loss = detached if total_loss is None else total_loss + detached
+            self.log("train_loss", total_loss, prog_bar=True)
+            return None
+
+        constraints = self.hparams.constraints
+        cweights = float(self.hparams.cweights)
 
         output_dict = self.forward(batch, mode='train', batch_idx=batch_idx, constraints=constraints, cweights=cweights)
 
-        tqdm_dict = {"train_loss": output_dict['loss']}
-        output = OrderedDict({"loss": output_dict['loss'], "log": tqdm_dict})
-
-        return output
+        self.log("train_loss", output_dict['loss'], prog_bar=True)
+        return output_dict['loss']
 
     def validation_step(self, batch, batch_idx):
         batch = data.dotdict(batch)
@@ -290,6 +315,7 @@ class Model(pl.LightningModule):
         outputD = {"predictions": output_dict['predictions'], "scores": output_dict['scores'],
                    "ground_truth": batch.labels, "meta_data": batch.meta_data}
         output = OrderedDict(outputD)
+        self._validation_outputs.append(output)
 
         if self.hparams.mode!='test':
             if self.hparams.write_async:
@@ -343,35 +369,31 @@ class Model(pl.LightningModule):
         #     self._constD = dict()
         return result
 
-    def validation_epoch_end(self, outputs):
+    def on_validation_epoch_end(self):
+        outputs = self._validation_outputs
+        self._validation_outputs = []
         eval_results = self.evaluation_end(outputs, 'dev')
-        result = {}
         if eval_results != None:
-            result = {"log": eval_results, "eval_acc": eval_results['eval_f1']}
-
-        return result
+            self.log_dict(eval_results, sync_dist=False)
+            # the checkpoint callback monitors eval_acc
+            self.log("eval_acc", eval_results['eval_f1'], prog_bar=True)
 
     def test_step(self, batch, batch_idx):
         return self.validation_step(batch, batch_idx)
 
-    def test_epoch_end(self, outputs):
+    def on_test_epoch_end(self):
+        outputs = self._validation_outputs
+        self._validation_outputs = []
         eval_results = self.evaluation_end(outputs, 'test')
         self.outputs = outputs
-        result = {"log": eval_results, "progress_bar": eval_results,
-                  "test_acc": eval_results['eval_f1']}
         self.results = eval_results
+        if eval_results != None:
+            self.log_dict(eval_results, sync_dist=False)
+            self.log("test_acc", eval_results['eval_f1'], prog_bar=True)
         if self.hparams.write_async:
             while not sem.acquire(blocking=True):
                 pass
             sem.release()
-        return result
-
-    # obligatory definitions - pass actual through fit
-    def train_dataloader(self):
-        return None
-
-    def val_dataloader(self):
-        return None
 
     def write_to_file(self, output, batch_idx,task):
         if self.hparams.write_async:
@@ -391,7 +413,7 @@ class Model(pl.LightningModule):
             for i, token in enumerate(sentence):
                 if '[unused' in token:
                     if extraction[i].item() == 2:
-                        rel_case = int(re.search('\[unused(.*)\]', token).group(1))
+                        rel_case = int(re.search(r'\[unused(.*)\]', token).group(1))
                     continue
                 if extraction[i] == 1:
                     arg1.append(token)

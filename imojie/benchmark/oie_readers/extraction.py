@@ -1,4 +1,4 @@
-from sklearn.preprocessing.data import binarize
+from sklearn.preprocessing import binarize  # moved out of sklearn.preprocessing.data in 0.22
 from .argument import Argument
 from operator import itemgetter
 from collections import defaultdict

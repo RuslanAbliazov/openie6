@@ -12,12 +12,8 @@ import numpy as np
 from tqdm import tqdm
 
 import torch
-from torchtext import data
 from transformers import AutoTokenizer
-from torchtext.vocab import build_vocab_from_iterator
-from torchtext.data.utils import get_tokenizer
-from torchtext.vocab import Vocab
-from torchtext.data.functional import numericalize_tokens_from_iterator
+from fields import Example, PadField
 
 def remerge_sent(sent):
     # merges tokens which are not separated by white-space
@@ -31,9 +27,12 @@ def remerge_sent(sent):
             tok = sent[i]
             if not tok.whitespace_:
                 ntok = sent[i+1]
-                # in-place operation.
-                sent.merge(tok.idx, ntok.idx+len(ntok))
+                # spaCy 3 removed Doc.merge; retokenize() replaces it. Restart the
+                # inner scan after a merge, since the token indices have shifted.
+                with sent.retokenize() as retokenizer:
+                    retokenizer.merge(sent[tok.i:ntok.i + 1])
                 changed = True
+                break
             i += 1
     return sent
 
@@ -100,11 +99,12 @@ def _process_data(inp_fp, hparams, fields, tokenizer, label_dict, spacy_model=No
                 targets = []
                 sentence = None
             # starting new example
-            if line is not '':
+            if line != '':
                 new_example = False
                 sentence = line
 
-                tokenized_words = tokenizer.batch_encode_plus(sentence.split())
+                # batch_encode_plus was removed in transformers 5; calling the tokenizer does the same
+                tokenized_words = tokenizer(sentence.split(), add_special_tokens=False)
                 input_ids, word_starts, lang = [hparams.bos_token_id], [], []
                 for tokens in tokenized_words['input_ids']:
                     if len(tokens) == 0: # special tokens like \x9c
@@ -138,7 +138,7 @@ def _process_data(inp_fp, hparams, fields, tokenizer, label_dict, spacy_model=No
             exampleD['verb'] = verb
         
     for exampleD in exampleDs:
-        example = data.Example.fromdict(exampleD, fields)
+        example = Example.fromdict(exampleD, fields)
         examples.append(example)
     return examples, orig_sentences
 
@@ -147,22 +147,25 @@ def process_data(hparams, predict_sentences=None):
     hparams.bos_token_id, hparams.eos_token_id = 101, 102
 
     do_lower_case = 'uncased' in hparams.model_str
-    tokenizer = AutoTokenizer.from_pretrained(hparams.model_str, do_lower_case=do_lower_case, use_fast=True, data_dir='data/pretrained_cache',
-                                              add_special_tokens=False, additional_special_tokens=['[unused1]', '[unused2]', '[unused3]'])
+    # add_special_tokens can no longer be set on the tokenizer itself (it clashes with
+    # the method of that name), so it is passed at the call below instead; data_dir was
+    # never a tokenizer argument and is spelled cache_dir.
+    tokenizer = AutoTokenizer.from_pretrained(hparams.model_str, do_lower_case=do_lower_case, use_fast=True, cache_dir='data/pretrained_cache',
+                                              additional_special_tokens=['[unused1]', '[unused2]', '[unused3]'])
 
     nlp = spacy.load("en_core_web_sm")
     pad_index = tokenizer.convert_tokens_to_ids(tokenizer.pad_token)
 
-    TEXT = data.Field(use_vocab=False, batch_first=True, pad_token=pad_index)
-    WORD_STARTS = data.Field(use_vocab=False, batch_first=True, pad_token=0)
-    POS = data.Field(use_vocab=False, batch_first=True, pad_token=0)
-    POS_INDEX = data.Field(use_vocab=False, batch_first=True, pad_token=0)
-    VERB = data.Field(use_vocab=False, batch_first=True, pad_token=0)
-    VERB_INDEX = data.Field(use_vocab=False, batch_first=True, pad_token=0)
-    META_DATA = data.Field(sequential=False)
-    VERB_WORDS = data.Field(sequential=False)
-    POS_WORDS = data.Field(sequential=False)
-    LABELS = data.NestedField(data.Field(use_vocab=False, batch_first=True, pad_token=-100), use_vocab=False)
+    TEXT = PadField(pad_token=pad_index)
+    WORD_STARTS = PadField(pad_token=0)
+    POS = PadField(pad_token=0)
+    POS_INDEX = PadField(pad_token=0)
+    VERB = PadField(pad_token=0)
+    VERB_INDEX = PadField(pad_token=0)
+    META_DATA = PadField(sequential=False)
+    VERB_WORDS = PadField(sequential=False)
+    POS_WORDS = PadField(sequential=False)
+    LABELS = PadField(pad_token=-100, nested=True)
 
     fields = {'text': ('text', TEXT), 'labels': ('labels', LABELS), 'word_starts': (
         'word_starts', WORD_STARTS), 'meta_data': ('meta_data', META_DATA)}
@@ -204,7 +207,7 @@ def process_data(hparams, predict_sentences=None):
                 predict_sentences.append('\n')
 
         predict_examples, all_sentences = _process_data(predict_sentences, hparams, fields, tokenizer, label_dict, None)
-        META_DATA.build_vocab(data.Dataset(predict_examples, fields=fields.values()))
+        META_DATA.build_vocab(predict_examples)
 
         predict_dataset = [(len(ex.text), idx, ex, fields) for idx, ex in enumerate(predict_examples)]
         train_dataset, dev_dataset, test_dataset = predict_dataset, predict_dataset, predict_dataset
@@ -227,8 +230,7 @@ def process_data(hparams, predict_sentences=None):
         else:
             test_examples = pickle.load(open(cached_test_fp, 'rb'))
 
-        META_DATA.build_vocab(data.Dataset(train_examples, fields=fields.values()), data.Dataset(
-            dev_examples, fields=fields.values()), data.Dataset(test_examples, fields=fields.values()))
+        META_DATA.build_vocab(train_examples, dev_examples, test_examples)
 
         train_dataset = [(len(ex.text), idx, ex, fields) for idx, ex in enumerate(train_examples)]
         dev_dataset = [(len(ex.text), idx, ex, fields) for idx, ex in enumerate(dev_examples)]

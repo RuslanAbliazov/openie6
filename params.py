@@ -1,6 +1,25 @@
 import argparse
 
 
+def add_trainer_args(parser):
+    """Trainer flags the code reads.
+
+    pytorch-lightning used to inject these through Trainer.add_argparse_args, which
+    Lightning 2 removed; the names and defaults are kept so the published commands
+    still work.  --gpus is translated to accelerator/devices in run.py, and
+    --train_percent_check becomes limit_train_batches.
+    """
+    parser.add_argument('--gpus', default=0, type=int)
+    parser.add_argument('--num_sanity_val_steps', default=2, type=int)
+    parser.add_argument('--accumulate_grad_batches', default=1)
+    parser.add_argument('--gradient_clip_val', default=None)
+    parser.add_argument('--train_percent_check', default=1.0, type=float)
+    parser.add_argument('--val_check_interval', default=1.0, type=float)
+    parser.add_argument('--track_grad_norm', default=-1, type=int)  # accepted, not used
+    parser.add_argument('--num_tpu_cores', default=None, type=int)  # accepted, not used
+    return parser
+
+
 def add_args(parser):
     # Optimization arguments
     parser.add_argument('--epochs', type=int)

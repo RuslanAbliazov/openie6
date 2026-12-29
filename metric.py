@@ -9,7 +9,6 @@ from tqdm import tqdm
 import os
 import ipdb
 import pickle
-from overrides import overrides
 import numpy as np
 import warnings
 import regex as re
@@ -470,7 +469,7 @@ class Carb():
         for i, token in enumerate(sentence):
             if '[unused' in token:
                 if extraction[i].item() == 2:
-                    rel_case = int(re.search('\[unused(.*)\]', token).group(1))
+                    rel_case = int(re.search(r'\[unused(.*)\]', token).group(1))
                 continue
             if extraction[i] == 1:
                 arg1.append(token)

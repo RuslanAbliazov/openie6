@@ -18,15 +18,72 @@ from model import Model, set_seed
 from torch.utils.data import DataLoader
 import torch
 from pytorch_lightning import Trainer
-from pytorch_lightning.logging import TensorBoardLogger
+from pytorch_lightning.loggers import TensorBoardLogger
 from pytorch_lightning.callbacks import ModelCheckpoint
 import warnings
-from imojie.aggregate.score import rescore
 from oie_readers.extraction import Extraction
 # necessary to ignore lots of numpy+tensorflow warnings
 warnings.filterwarnings('ignore')
 
 has_cuda = torch.cuda.is_available()
+has_mps = torch.backends.mps.is_available()
+
+
+def pick_accelerator(gpus):
+    """Translate the old --gpus flag into Lightning 2's accelerator/devices pair.
+
+    CUDA first, then Apple Silicon, then CPU.  OPENIE6_DEVICE overrides the choice.
+    """
+    forced = os.environ.get('OPENIE6_DEVICE')
+    if forced:
+        if forced.startswith('cuda'):
+            return 'gpu', 1
+        if forced.startswith('mps'):
+            return 'mps', 1
+        return 'cpu', 1
+    if not gpus:
+        return ('mps', 1) if has_mps else ('cpu', 1)
+    if has_cuda:
+        return 'gpu', int(gpus)
+    if has_mps:
+        return 'mps', 1
+    return 'cpu', 1
+
+
+def load_checkpoint_dict(path):
+    """Read a checkpoint saved by pytorch-lightning 0.7.6.
+
+    torch.load defaults to weights_only=True since torch 2.6, which rejects the
+    pickled argparse.Namespace those files carry under the 'hparams' key.
+    """
+    return torch.load(path, map_location=torch.device('cpu'), weights_only=False)
+
+
+def checkpoint_hparams(checkpoint):
+    """Hyperparameters of a checkpoint, whichever Lightning version wrote it.
+
+    0.7.6 stored them under 'hparams', Lightning 2 stores them under
+    'hyper_parameters', so both the released models and freshly trained ones load.
+    """
+    for key in ('hparams', 'hyper_parameters'):
+        if key in checkpoint:
+            return dict(checkpoint[key])
+    raise KeyError('no hyperparameters in checkpoint')
+
+
+def load_weights(model, checkpoint_path):
+    """Put a checkpoint's weights into `model`.
+
+    Lightning 2 removed Trainer(resume_from_checkpoint=...) and cannot read the
+    0.7.6 checkpoint layout, so the state dict is applied directly.
+    """
+    state_dict = load_checkpoint_dict(checkpoint_path)['state_dict']
+    missing, unexpected = model.load_state_dict(state_dict, strict=False)
+    if missing:
+        print(f'[checkpoint] missing keys: {len(missing)} (first: {missing[:3]})')
+    if unexpected:
+        print(f'[checkpoint] unexpected keys: {len(unexpected)} (first: {unexpected[:3]})')
+    return model
 
 def get_logger(mode, hparams):
     log_dir = hparams.save+'/logs/'
@@ -53,10 +110,19 @@ def get_checkpoint_path(hparams):
 def train(hparams, checkpoint_callback, meta_data_vocab, train_dataloader, val_dataloader, test_dataloader, all_sentences):
     model = Model(hparams, meta_data_vocab)
     logger = get_logger('train', hparams)
-    trainer = Trainer(show_progress_bar=True, num_sanity_val_steps=hparams.num_sanity_val_steps, gpus=hparams.gpus, logger=logger, checkpoint_callback=checkpoint_callback, min_epochs=hparams.epochs, max_epochs=hparams.epochs,
-                      accumulate_grad_batches=int(hparams.accumulate_grad_batches), gradient_clip_val=hparams.gradient_clip_val, num_tpu_cores=hparams.num_tpu_cores, use_tpu=hparams.use_tpu, train_percent_check=hparams.train_percent_check, track_grad_norm=hparams.track_grad_norm)
-    # val_percent_check=0, max_steps=hparams.max_steps, progress_bar_refresh_rate=10
-    trainer.fit(model, train_dataloader=train_dataloader,
+    accelerator, devices = pick_accelerator(hparams.gpus)
+    trainer_kwargs = dict(
+        enable_progress_bar=True, num_sanity_val_steps=hparams.num_sanity_val_steps,
+        accelerator=accelerator, devices=devices, logger=logger,
+        callbacks=[checkpoint_callback] if checkpoint_callback else None,
+        min_epochs=hparams.epochs, max_epochs=hparams.epochs,
+        limit_train_batches=hparams.train_percent_check)
+    if model.automatic_optimization:
+        # with manual optimization Lightning 2 refuses these two and the model does them itself
+        trainer_kwargs['accumulate_grad_batches'] = int(hparams.accumulate_grad_batches)
+        trainer_kwargs['gradient_clip_val'] = hparams.gradient_clip_val
+    trainer = Trainer(**trainer_kwargs)
+    trainer.fit(model, train_dataloaders=train_dataloader,
                 val_dataloaders=val_dataloader)
     shutil.move(hparams.save+f'/logs/train.part', hparams.save+f'/logs/train')
 
@@ -65,11 +131,7 @@ def resume(hparams, checkpoint_callback, meta_data_vocab, train_dataloader, val_
     checkpoint_paths = get_checkpoint_path(hparams)
     assert len(checkpoint_paths) == 1
     checkpoint_path = checkpoint_paths[0]
-    if has_cuda:
-        loaded_hparams_dict = torch.load(checkpoint_path)['hparams']
-    else:
-        loaded_hparams_dict = torch.load(
-            checkpoint_path, map_location=torch.device('cpu'))['hparams']
+    loaded_hparams_dict = checkpoint_hparams(load_checkpoint_dict(checkpoint_path))
     current_hparams_dict = vars(hparams)
     loaded_hparams_dict = data.override_args(
         loaded_hparams_dict, current_hparams_dict, sys.argv[1:])
@@ -77,10 +139,22 @@ def resume(hparams, checkpoint_callback, meta_data_vocab, train_dataloader, val_
 
     model = Model(loaded_hparams, meta_data_vocab)
 
+    load_weights(model, checkpoint_path)
+
     logger = get_logger('resume', hparams)
-    trainer = Trainer(show_progress_bar=True, num_sanity_val_steps=5, gpus=hparams.gpus, logger=logger, checkpoint_callback=checkpoint_callback, min_epochs=hparams.epochs, max_epochs=hparams.epochs, resume_from_checkpoint=checkpoint_path, accumulate_grad_batches=int(
-        hparams.accumulate_grad_batches), gradient_clip_val=hparams.gradient_clip_val, num_tpu_cores=hparams.num_tpu_cores, use_tpu=hparams.use_tpu, train_percent_check=hparams.train_percent_check, track_grad_norm=hparams.track_grad_norm, val_check_interval=hparams.val_check_interval)
-    trainer.fit(model, train_dataloader=train_dataloader,
+    accelerator, devices = pick_accelerator(hparams.gpus)
+    trainer_kwargs = dict(
+        enable_progress_bar=True, num_sanity_val_steps=5, accelerator=accelerator,
+        devices=devices, logger=logger,
+        callbacks=[checkpoint_callback] if checkpoint_callback else None,
+        min_epochs=hparams.epochs, max_epochs=hparams.epochs,
+        limit_train_batches=hparams.train_percent_check,
+        val_check_interval=hparams.val_check_interval)
+    if model.automatic_optimization:
+        trainer_kwargs['accumulate_grad_batches'] = int(hparams.accumulate_grad_batches)
+        trainer_kwargs['gradient_clip_val'] = hparams.gradient_clip_val
+    trainer = Trainer(**trainer_kwargs)
+    trainer.fit(model, train_dataloaders=train_dataloader,
                 val_dataloaders=val_dataloader)
     shutil.move(hparams.save+f'/logs/resume.part',
                 hparams.save+f'/logs/resume')
@@ -89,10 +163,7 @@ def resume(hparams, checkpoint_callback, meta_data_vocab, train_dataloader, val_
 def test(hparams, checkpoint_callback, meta_data_vocab, train_dataloader, val_dataloader, test_dataloader, all_sentences, mapping=None, conj_word_mapping=None):
     checkpoint_paths = get_checkpoint_path(hparams)
     if not 'train' in hparams.mode:
-        if has_cuda:
-            loaded_hparams_dict = torch.load(checkpoint_paths[0])['hparams']
-        else:
-            loaded_hparams_dict = torch.load(checkpoint_paths[0], map_location=torch.device('cpu'))['hparams']
+        loaded_hparams_dict = checkpoint_hparams(load_checkpoint_dict(checkpoint_paths[0]))
         current_hparams_dict = vars(hparams)
         loaded_hparams_dict = data.override_args(loaded_hparams_dict, current_hparams_dict, sys.argv[1:])
         loaded_hparams = data.convert_to_namespace(loaded_hparams_dict)
@@ -108,9 +179,11 @@ def test(hparams, checkpoint_callback, meta_data_vocab, train_dataloader, val_da
     logger = get_logger('test', hparams)
     test_f = open(hparams.save+'/logs/test.txt', 'w')
 
+    accelerator, devices = pick_accelerator(hparams.gpus)
     for checkpoint_path in checkpoint_paths:
-        trainer = Trainer(logger=logger, gpus=hparams.gpus,resume_from_checkpoint=checkpoint_path)
-        trainer.test(model, test_dataloaders=test_dataloader)
+        load_weights(model, checkpoint_path)
+        trainer = Trainer(logger=logger, accelerator=accelerator, devices=devices)
+        trainer.test(model, dataloaders=test_dataloader)
         result = model.results
         test_f.write(f'{checkpoint_path}\t{result}\n')
         test_f.flush()
@@ -126,14 +199,12 @@ def predict(hparams, checkpoint_callback, meta_data_vocab, train_dataloader, val
     checkpoint_paths = get_checkpoint_path(hparams)
     assert len(checkpoint_paths) == 1
     checkpoint_path = checkpoint_paths[0]
-    if has_cuda:
-        loaded_hparams_dict = torch.load(checkpoint_path)['hparams']
-    else:
-        loaded_hparams_dict = torch.load(checkpoint_path, map_location=torch.device('cpu'))['hparams']
+    loaded_hparams_dict = checkpoint_hparams(load_checkpoint_dict(checkpoint_path))
     current_hparams_dict = vars(hparams)
     loaded_hparams_dict = data.override_args(loaded_hparams_dict, current_hparams_dict, sys.argv[1:])
     loaded_hparams = data.convert_to_namespace(loaded_hparams_dict)
     model = Model(loaded_hparams, meta_data_vocab)
+    load_weights(model, checkpoint_path)
 
     if mapping != None:
         model._metric.mapping = mapping
@@ -141,10 +212,11 @@ def predict(hparams, checkpoint_callback, meta_data_vocab, train_dataloader, val
         model._metric.conj_word_mapping = conj_word_mapping
 
     logger = None
-    trainer = Trainer(gpus=hparams.gpus, logger=logger, resume_from_checkpoint=checkpoint_path)
+    accelerator, devices = pick_accelerator(hparams.gpus)
+    trainer = Trainer(accelerator=accelerator, devices=devices, logger=logger)
     start_time = time.time()
     model.all_sentences = all_sentences
-    trainer.test(model, test_dataloaders=test_dataloader)
+    trainer.test(model, dataloaders=test_dataloader)
     end_time = time.time()
     print(f'Total Time taken = {end_time-start_time} s')
 
@@ -232,7 +304,9 @@ def splitpredict(hparams, checkpoint_callback, meta_data_vocab, train_dataloader
         f.write('\n'.join(label_lines))
         f.close()
 
-    if hparams.rescoring:    
+    if hparams.rescoring:
+        # pulls in the bundled imojie package and its allennlp stack
+        from imojie.aggregate.score import rescore
         print()
         print("Starting re-scoring ...")
         print()
@@ -429,8 +503,11 @@ def main(hparams):
     """
 
     if hparams.save != None:
+        # Lightning 2 split filepath into dirpath + filename and renamed period
         checkpoint_callback = ModelCheckpoint(
-            filepath=hparams.save+'/{epoch:02d}_{eval_acc:.3f}', verbose=True, monitor='eval_acc', mode='max', save_top_k=hparams.save_k if not hparams.debug else 0, period=0)
+            dirpath=hparams.save, filename='{epoch:02d}_{eval_acc:.3f}', verbose=True,
+            monitor='eval_acc', mode='max',
+            save_top_k=hparams.save_k if not hparams.debug else 0, every_n_epochs=1)
     else:
         checkpoint_callback = None
 
@@ -462,7 +539,7 @@ def main(hparams):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser = Trainer.add_argparse_args(parser)
+    parser = params.add_trainer_args(parser)  # Trainer.add_argparse_args was removed in Lightning 2
     parser = params.add_args(parser)
     hyperparams = parser.parse_args()
     set_seed(hyperparams.seed)
